@@ -1,116 +1,138 @@
-// Bubble Lagoon — flight physics: the shot bubble, wall bounces, snapping.
-// Pure logic (no DOM). The renderer reuses simulateAim() to draw the aim
-// preview, so what the player sees is exactly what the shot will do.
-import {
-  CONFIG,
-  WALL_LEFT,
-  WALL_RIGHT,
-  cellCenter,
-  rowLength,
-} from './config.js';
+// Bubble Lagoon — flight, wall bounce, sticking and the aim guide.
+// The projectile moves in small substeps so fast shots cannot tunnel through
+// a bubble or the ceiling.
+import { GAME, CEILING_Y } from './config.js';
+import { cellCenter, getCell, neighbours } from './board.js';
 
-/** A bubble in flight. angleDeg is measured from straight up (0 = up). */
-export function createFlyingBubble(x, y, angleDeg, bubble) {
-  const angle = (angleDeg * Math.PI) / 180;
-  return {
-    x,
-    y,
-    vx: Math.sin(angle) * CONFIG.flySpeed,
-    vy: -Math.cos(angle) * CONFIG.flySpeed,
-    color: bubble.color,
-    kind: bubble.kind,
-    pierced: false, // a 'pierce' bubble passes through one bubble
-    alive: true,
-  };
+const SUBSTEP = 4;
+
+function dist2(ax, ay, bx, by) {
+  const dx = ax - bx;
+  const dy = ay - by;
+  return dx * dx + dy * dy;
 }
 
-/** Find the empty cell nearest a point, preferring cells adjacent to bubbles. */
-function nearestEmptyCell(board, x, y) {
+// Advance one projectile by dt seconds. Returns an event:
+// { type: 'flying' } | { type: 'bounce' } |
+// { type: 'stick', row, col, reason: 'ceiling' | 'bubble' }
+export function stepProjectile(proj, board, dropPx, dt) {
+  const speed = GAME.projectileSpeed;
+  let remaining = speed * dt;
+  while (remaining > 0) {
+    const step = Math.min(SUBSTEP, remaining);
+    remaining -= step;
+    proj.x += proj.vx * (step / speed);
+    proj.y += proj.vy * (step / speed);
+
+    // Wall bounce.
+    if (proj.x - GAME.bubbleRadius <= GAME.wallLeft) {
+      proj.x = GAME.wallLeft + GAME.bubbleRadius;
+      proj.vx = Math.abs(proj.vx);
+      return { type: 'bounce' };
+    }
+    if (proj.x + GAME.bubbleRadius >= GAME.wallRight) {
+      proj.x = GAME.wallRight - GAME.bubbleRadius;
+      proj.vx = -Math.abs(proj.vx);
+      return { type: 'bounce' };
+    }
+    // Ceiling.
+    if (proj.y - GAME.bubbleRadius <= CEILING_Y + dropPx) {
+      const snap = findSnapCell(board, proj.x, proj.y, dropPx);
+      return { type: 'stick', row: snap.row, col: snap.col, reason: 'ceiling' };
+    }
+    // Bubble contact.
+    const hit = nearestBubble(board, proj.x, proj.y, dropPx);
+    if (hit) {
+      const snap = findSnapCell(board, proj.x, proj.y, dropPx);
+      return { type: 'stick', row: snap.row, col: snap.col, reason: 'bubble' };
+    }
+  }
+  return { type: 'flying' };
+}
+
+function nearestBubble(board, x, y, dropPx) {
+  const r2 = (2 * GAME.bubbleRadius - 1) * (2 * GAME.bubbleRadius - 1);
+  for (let r = 0; r < board.length; r++) {
+    for (let c = 0; c < GAME.cols; c++) {
+      if (!board[r][c]) continue;
+      const { x: cx, y: cy } = cellCenter(r, c, dropPx);
+      if (dist2(x, y, cx, cy) < r2) return { row: r, col: c };
+    }
+  }
+  return null;
+}
+
+// The empty cell nearest (x, y) that touches the ceiling or another bubble.
+export function findSnapCell(board, x, y, dropPx) {
   let best = null;
-  let bestDist = Infinity;
-  // Search the board plus one fresh row below it; clamp columns to the row.
-  for (let row = 0; row <= board.length; row++) {
-    for (let col = 0; col < rowLength(row); col++) {
-      if (row < board.length && board[row][col]) continue;
-      const c = cellCenter(row, col);
-      const d = (c.x - x) ** 2 + (c.y - y) ** 2;
-      if (d < bestDist) {
-        bestDist = d;
-        best = { row, col };
+  let bestD = Infinity;
+  const maxRow = board.length; // one fresh row below the board is allowed
+  for (let r = 0; r <= maxRow; r++) {
+    for (let c = 0; c < GAME.cols; c++) {
+      if (r < board.length && board[r][c]) continue;
+      if (r > 0) {
+        const touches = neighbours(r, c).some(([nr, nc]) => getCell(board, nr, nc));
+        if (!touches) continue;
+      }
+      const { x: cx, y: cy } = cellCenter(r, c, dropPx);
+      const d = dist2(x, y, cx, cy);
+      if (d < bestD) {
+        bestD = d;
+        best = { row: r, col: c };
       }
     }
+  }
+  // Fallback: the top row cell straight above the shot.
+  if (!best) {
+    const col = Math.max(0, Math.min(GAME.cols - 1, Math.round((x - GAME.boardX) / GAME.bubbleDiameter)));
+    best = { row: 0, col };
   }
   return best;
 }
 
-/**
- * Step one flying bubble forward by dt seconds.
- * Returns { status: 'flying' } while airborne, or
- * { status: 'attached', row, col } once it sticks to the grid.
- * A 'pierce' bubble ignores the first bubble it touches and keeps flying.
- */
-export function stepFlying(board, f, dt) {
-  f.x += f.vx * dt;
-  f.y += f.vy * dt;
-
-  // Side walls: a clean elastic bounce.
-  if (f.x < WALL_LEFT) {
-    f.x = WALL_LEFT;
-    f.vx = Math.abs(f.vx);
-  } else if (f.x > WALL_RIGHT) {
-    f.x = WALL_RIGHT;
-    f.vx = -Math.abs(f.vx);
-  }
-
-  // Ceiling: stick to the top row.
-  if (f.y - CONFIG.bubbleRadius <= CONFIG.boardTop - CONFIG.rowHeight) {
-    const cell = nearestEmptyCell(board, f.x, f.y);
-    return { status: 'attached', row: cell.row, col: cell.col };
-  }
-
-  // Collision with a board bubble: stick to the nearest empty cell.
-  const r = CONFIG.bubbleRadius;
-  for (let row = 0; row < board.length; row++) {
-    for (let col = 0; col < rowLength(row); col++) {
-      const cell = board[row][col];
-      if (!cell) continue;
-      const c = cellCenter(row, col);
-      const dx = f.x - c.x;
-      const dy = f.y - c.y;
-      if (dx * dx + dy * dy < (r * 1.9) ** 2) {
-        if (f.kind === 'pierce' && !f.pierced) {
-          // Punch through this one bubble and keep flying.
-          f.pierced = true;
-          f.x += f.vx * dt * 2;
-          f.y += f.vy * dt * 2;
-          return { status: 'flying' };
-        }
-        const target = nearestEmptyCell(board, f.x, f.y);
-        return { status: 'attached', row: target.row, col: target.col };
-      }
+// Aim guide: points from the shooter along the aim angle, with at most one
+// wall bounce, ending at the predicted landing point. Returns
+// { points: [{x,y}...], landing: {x,y} | null, hitRow, hitCol }.
+export function aimRay(board, origin, angleRad, dropPx) {
+  const dir = { x: Math.sin(angleRad), y: -Math.cos(angleRad) };
+  const points = [{ x: origin.x, y: origin.y }];
+  let x = origin.x;
+  let y = origin.y;
+  let vx = dir.x;
+  let vy = dir.y;
+  let bounced = false;
+  let landing = null;
+  let hitRow = -1;
+  let hitCol = -1;
+  for (let i = 0; i < 400; i++) {
+    x += vx * SUBSTEP;
+    y += vy * SUBSTEP;
+    if (x - GAME.bubbleRadius <= GAME.wallLeft || x + GAME.bubbleRadius >= GAME.wallRight) {
+      if (bounced) break;
+      bounced = true;
+      vx = -vx;
+      x = Math.max(GAME.wallLeft + GAME.bubbleRadius, Math.min(GAME.wallRight - GAME.bubbleRadius, x));
+      points.push({ x, y });
+      continue;
+    }
+    if (y - GAME.bubbleRadius <= CEILING_Y + dropPx) {
+      const snap = findSnapCell(board, x, y, dropPx);
+      const c = cellCenter(snap.row, snap.col, dropPx);
+      landing = { x: c.x, y: c.y };
+      hitRow = snap.row;
+      hitCol = snap.col;
+      break;
+    }
+    const hit = nearestBubble(board, x, y, dropPx);
+    if (hit) {
+      const snap = findSnapCell(board, x, y, dropPx);
+      const c = cellCenter(snap.row, snap.col, dropPx);
+      landing = { x: c.x, y: c.y };
+      hitRow = snap.row;
+      hitCol = snap.col;
+      break;
     }
   }
-  return { status: 'flying' };
-}
-
-/**
- * Dry-run the aim: simulate the shot without touching the real board and
- * return the polyline points plus the predicted landing cell. The renderer
- * draws this as the dashed aim guide, so preview and reality always agree.
- */
-export function simulateAim(board, x, y, angleDeg, kind) {
-  const ghost = createFlyingBubble(x, y, angleDeg, {
-    color: 'blue',
-    kind: kind || 'normal',
-  });
-  const points = [{ x: ghost.x, y: ghost.y }];
-  const dt = 1 / 120;
-  for (let i = 0; i < 600; i++) {
-    const result = stepFlying(board, ghost, dt);
-    points.push({ x: ghost.x, y: ghost.y });
-    if (result.status === 'attached') {
-      return { points, landing: { row: result.row, col: result.col } };
-    }
-  }
-  return { points, landing: null };
+  points.push({ x, y });
+  return { points, landing, hitRow, hitCol };
 }

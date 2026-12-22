@@ -1,74 +1,51 @@
-// Bubble Lagoon — shared constants and hex-grid geometry.
-// Pure data and small helpers: no DOM, no audio, no canvas. The Node logic
-// tests import this file directly, so the rules are verified without a browser.
-export const CONFIG = {
-  canvasWidth: 720,
-  canvasHeight: 960,
-  cols: 10, // bubbles in an even row; odd rows hold cols - 1
-  bubbleRadius: 22,
-  rowHeight: 38, // radius * sqrt(3), classic hex packing
-  boardTop: 92,
-  dangerY: 772, // a bubble crossing this line ends the game
-  shooterY: 884,
-  flySpeed: 820, // px per second
-  shotsPerDrop: 7, // ceiling pushes a new row down every N shots
-  maxAimDeg: 78, // aim is clamped to this many degrees off vertical
-  // Bubble colours. Power-up kinds live in powerups.js.
-  baseColors: ['red', 'yellow', 'green', 'blue', 'purple'],
-  colors: {
-    red: '#ff5a5f',
-    yellow: '#ffc93c',
-    green: '#3ddc84',
-    blue: '#4aa8ff',
-    purple: '#b678ff',
-    bomb: '#3a3f4a',
-    rainbow: '#ffffff',
-    freeze: '#7fe7ff',
-    pierce: '#e8ecf4',
-  },
-  colorNames: {
-    red: '珊瑚红',
-    yellow: '阳光黄',
-    green: '叶绿',
-    blue: '天空蓝',
-    purple: '紫罗兰',
-    bomb: '炸弹泡',
-    rainbow: '彩虹泡',
-    freeze: '冰冻泡',
-    pierce: '穿透泡',
-  },
+// Bubble Lagoon — tuning constants and the original lagoon palette.
+// All numbers are in canvas pixels; the playfield is 960 x 600.
+export const GAME = {
+  width: 960,
+  height: 600,
+  bubbleRadius: 17,
+  bubbleDiameter: 34,
+  cols: 12,
+  startRows: 6,
+  rowHeight: 30,
+  boardX: 268,
+  boardY: 66,
+  wallLeft: 251,
+  wallRight: 693,
+  dangerY: 520,
+  shooterX: 480,
+  shooterY: 556,
+  projectileSpeed: 780,
+  // One ceiling push per shot: a full row drops after this many shots.
+  shotsPerDropRow: 5,
+  freezeTurns: 3,
+  bombChance: 0.12,
+  freezeChance: 0.1,
+  popScore: 10,
+  fallScore: 15,
+  maxAimDegrees: 80,
 };
 
-// Left edge of the even rows; the board is centred on the canvas.
-export const BOARD_LEFT =
-  (CONFIG.canvasWidth - CONFIG.cols * CONFIG.bubbleRadius * 2) / 2;
-// Playfield side walls the flying bubble bounces off.
-export const WALL_LEFT = CONFIG.bubbleRadius + 6;
-export const WALL_RIGHT = CONFIG.canvasWidth - CONFIG.bubbleRadius - 6;
+export const CEILING_Y = GAME.boardY - GAME.bubbleRadius;
 
-/** Bubbles in a row: even rows are full width, odd rows are one short. */
-export function rowLength(row) {
-  return row % 2 === 0 ? CONFIG.cols : CONFIG.cols - 1;
-}
+// Six bubble colours of the lagoon. Each carries the shades render.js needs.
+export const COLORS = [
+  { key: 'coral', name: 'Coral', base: '#ff6b6b', light: '#ffb3b3', dark: '#c0392b' },
+  { key: 'sunny', name: 'Sunny', base: '#ffd93d', light: '#fff3a6', dark: '#d9a400' },
+  { key: 'lagoon', name: 'Lagoon', base: '#2ec4b6', light: '#8de8de', dark: '#0f7a6e' },
+  { key: 'sky', name: 'Sky', base: '#4cc9f0', light: '#a5e6fb', dark: '#1b7fb8' },
+  { key: 'violet', name: 'Violet', base: '#9b5de5', light: '#cdb4f6', dark: '#6d28a8' },
+  { key: 'lime', name: 'Lime', base: '#80ed99', light: '#c8f7c5', dark: '#3d9e57' },
+];
 
-/** Pixel centre of a board cell. */
-export function cellCenter(row, col) {
-  const r = CONFIG.bubbleRadius;
-  const x =
-    BOARD_LEFT + (row % 2 === 1 ? r : 0) + col * r * 2 + r;
-  const y = CONFIG.boardTop + row * CONFIG.rowHeight;
-  return { x, y };
-}
+// Power-up kinds. 'normal' bubbles carry a colour; power-ups carry a kind.
+export const POWERUP = {
+  bomb: 'bomb',
+  freeze: 'freeze',
+};
 
-/** Nearest board cell to a pixel point (may be occupied or out of bounds). */
-export function nearestCell(x, y) {
-  const row = Math.max(
-    0,
-    Math.round((y - CONFIG.boardTop) / CONFIG.rowHeight),
-  );
-  const r = CONFIG.bubbleRadius;
-  const col = Math.round(
-    (x - BOARD_LEFT - (row % 2 === 1 ? r : 0) - r) / (r * 2),
-  );
-  return { row, col };
+// Score shown per pop grows a little with the combo chain.
+export function popPoints(count, combo) {
+  const mult = 1 + 0.25 * Math.max(0, combo - 1);
+  return Math.round(GAME.popScore * count * mult);
 }

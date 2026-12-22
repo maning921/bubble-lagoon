@@ -1,552 +1,417 @@
-// Bubble Lagoon — game orchestration: state machine, input, scoring,
-// ceiling pressure, win / lose. The pure rules live in board.js,
-// physics.js and powerups.js; this file wires them to the canvas.
-import { CONFIG, cellCenter, rowLength } from './config.js';
+// Bubble Lagoon — game orchestration: state machine, input, the shot cycle,
+// ceiling pressure, scoring, level flow and the test hooks the browser checks use.
+import { GAME, COLORS, popPoints } from './config.js';
 import {
-  createLevel,
-  clusterAt,
-  floatingCells,
-  cellsInRadius,
-  removeCells,
-  countBubbles,
-  lowestBubbleBottom,
-  pushCeilingRow,
+  createBoard, randomTopRow, cellCenter, floodGroup, floatingCells,
+  removeCells, boardIsEmpty, colorsPresent, lowestBubbleBottom,
 } from './board.js';
-import { createFlyingBubble, stepFlying, simulateAim } from './physics.js';
-import {
-  createShooter,
-  currentBubble,
-  takeBubble,
-  aimAt,
-  setAim,
-} from './shooter.js';
-import {
-  POWERUPS,
-  popScore,
-  bombScore,
-  DROP_SCORE,
-  FREEZE_SCORE,
-} from './powerups.js';
+import { stepProjectile, aimRay } from './physics.js';
+import { resolvePowerup } from './powerups.js';
+import { Shooter } from './shooter.js';
 import { SoundFX } from './audio.js';
-import * as render from './render.js';
-
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const sfx = new SoundFX();
+import { Renderer, UI } from './render.js';
 
 const BEST_KEY = 'bubble-lagoon-best';
-let best = 0;
-try {
-  best = Number(localStorage.getItem(BEST_KEY) || 0) || 0;
-} catch {
-  best = 0;
-}
 
-const game = {
-  phase: 'title', // 'title' | 'playing' | 'levelclear' | 'gameover'
-  level: 1,
-  score: 0,
-  combo: 0,
-  board: createLevel(1),
-  shooter: createShooter(),
-  flying: null,
-  particles: [],
-  texts: [],
-  shotsSinceDrop: 0,
-  freezeTurns: 0,
-  shotsPerDrop: 6,
-  aim: null,
-  pointer: null,
-  overlayButtons: [],
-  muted: false,
-  startedAt: 0,
-};
-
-function saveBest() {
-  if (game.score > best) {
-    best = game.score;
-    try {
-      localStorage.setItem(BEST_KEY, String(best));
-    } catch {
-      // Storage unavailable (private mode, file://): best score is session-only.
-    }
+function loadBest() {
+  try {
+    return Number(window.localStorage.getItem(BEST_KEY) || 0) || 0;
+  } catch (e) {
+    return 0;
   }
 }
 
-function announce(msg) {
-  statusEl.textContent = msg;
+function saveBest(score) {
+  try {
+    window.localStorage.setItem(BEST_KEY, String(score));
+  } catch (e) {
+    // Private mode or file://: best score simply does not persist.
+  }
 }
 
-// ---------- particles & floating text ----------
+class Game {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.renderer = new Renderer(canvas);
+    this.sound = new SoundFX();
+    this.shooter = new Shooter();
+    this.screen = 'title';
+    this.best = loadBest();
+    this.titleBoard = createBoard(4);
+    this.board = [];
+    this.dropPx = 0;
+    this.shotsSinceDrop = 0;
+    this.freezeTurns = 0;
+    this.projectile = null;
+    this.aimActive = false;
+    this.aimRay = null;
+    this.score = 0;
+    this.level = 1;
+    this.levelBonus = 0;
+    this.combo = 0;
+    this.stats = { popped: 0, maxCombo: 0, shots: 0 };
+    this.levelClearAt = 0;
+    this._last = 0;
+    this._bindInput();
+    requestAnimationFrame((t) => this._loop(t));
+  }
 
-function burst(x, y, color, n = 10) {
-  for (let i = 0; i < n; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const speed = 60 + Math.random() * 220;
-    game.particles.push({
-      x,
-      y,
-      vx: Math.cos(a) * speed,
-      vy: Math.sin(a) * speed - 60,
-      life: 0.5 + Math.random() * 0.35,
-      maxLife: 0.85,
-      size: 3 + Math.random() * 5,
-      color,
-      gravity: 320,
+  // ---------------------------------------------------------- flow
+
+  startGame() {
+    this.board = createBoard(GAME.startRows);
+    this.dropPx = 0;
+    this.shotsSinceDrop = 0;
+    this.freezeTurns = 0;
+    this.projectile = null;
+    this.score = 0;
+    this.level = 1;
+    this.combo = 0;
+    this.stats = { popped: 0, maxCombo: 0, shots: 0 };
+    this.shooter.reset(colorsPresent(this.board));
+    this.screen = 'playing';
+  }
+
+  startLevel(level) {
+    const rows = Math.min(GAME.startRows + level - 1, 9);
+    this.board = createBoard(rows);
+    this.dropPx = 0;
+    this.shotsSinceDrop = 0;
+    this.shooter.reset(colorsPresent(this.board));
+    this.screen = 'playing';
+  }
+
+  endGame() {
+    this.screen = 'gameover';
+    this.projectile = null;
+    if (this.score > this.best) {
+      this.best = this.score;
+      saveBest(this.score);
+    }
+    this.sound.gameOverSound();
+  }
+
+  // ---------------------------------------------------------- input
+
+  _canvasPos(event) {
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * GAME.width,
+      y: ((event.clientY - rect.top) / rect.height) * GAME.height,
+    };
+  }
+
+  _inRect(pos, rect) {
+    return pos.x >= rect.x && pos.x <= rect.x + rect.w && pos.y >= rect.y && pos.y <= rect.y + rect.h;
+  }
+
+  _bindInput() {
+    const canvas = this.canvas;
+    canvas.addEventListener('pointermove', (event) => {
+      if (this.screen !== 'playing') return;
+      const pos = this._canvasPos(event);
+      this.shooter.aimAt(pos.x, pos.y);
+      this.aimActive = true;
+    });
+    canvas.addEventListener('pointerdown', (event) => {
+      this.sound.unlock();
+      const pos = this._canvasPos(event);
+      if (this.screen === 'title') {
+        if (this._inRect(pos, UI.startButton)) {
+          this.sound.clickSound();
+          this.startGame();
+        }
+        return;
+      }
+      if (this.screen === 'gameover') {
+        if (this._inRect(pos, UI.restartButton)) {
+          this.sound.clickSound();
+          this.startGame();
+        }
+        return;
+      }
+      if (this.screen === 'playing') {
+        this.shooter.aimAt(pos.x, pos.y);
+        this.aimActive = true;
+        this.shoot();
+      }
+    });
+    window.addEventListener('keydown', (event) => {
+      if (this.screen !== 'playing') {
+        if (event.code === 'Enter' && (this.screen === 'title' || this.screen === 'gameover')) {
+          this.sound.unlock();
+          this.startGame();
+        }
+        return;
+      }
+      if (event.code === 'ArrowLeft') this.shooter.aimBy(-0.06);
+      else if (event.code === 'ArrowRight') this.shooter.aimBy(0.06);
+      else if (event.code === 'Space') {
+        event.preventDefault();
+        this.shoot();
+      } else if (event.code === 'KeyM') {
+        this.sound.enabled = !this.sound.enabled;
+      }
     });
   }
-}
 
-function fallingBubble(x, y, color) {
-  game.particles.push({
-    x,
-    y,
-    vx: (Math.random() - 0.5) * 40,
-    vy: 30,
-    life: 1.1,
-    maxLife: 1.1,
-    size: CONFIG.bubbleRadius * 0.9,
-    color,
-    gravity: 500,
-    bubble: true,
-  });
-}
-
-function floatText(x, y, text, color = '#ffffff', size = 20) {
-  game.texts.push({ x, y, text, color, size, life: 1, maxLife: 1 });
-}
-
-function addScore(points, x, y) {
-  game.score += points;
-  if (x !== undefined) floatText(x, y, `+${points}`, '#ffd23c', 20);
-}
-
-// ---------- level lifecycle ----------
-
-function startLevel(level) {
-  game.level = level;
-  game.board = createLevel(level);
-  game.shooter = createShooter();
-  game.flying = null;
-  game.particles = [];
-  game.texts = [];
-  game.combo = 0;
-  game.shotsSinceDrop = 0;
-  game.freezeTurns = 0;
-  game.shotsPerDrop = Math.max(4, 7 - level);
-  game.phase = 'playing';
-  game.startedAt = performance.now();
-  announce(`第 ${level} 关开始，消除所有泡泡过关。`);
-}
-
-function startGame() {
-  game.score = 0;
-  startLevel(1);
-}
-
-function levelClear() {
-  const bonus = 300 + game.level * 100;
-  game.score += bonus;
-  saveBest();
-  game.phase = 'levelclear';
-  sfx.win();
-  announce(`第 ${game.level} 关通过！奖励 ${bonus} 分。`);
-}
-
-function gameOver(reason) {
-  saveBest();
-  game.phase = 'gameover';
-  sfx.lose();
-  announce(`游戏结束：${reason}。得分 ${game.score}。`);
-}
-
-// ---------- shooting & resolution ----------
-
-function shoot() {
-  if (game.phase !== 'playing' || game.flying) return false;
-  const bubble = takeBubble(game.shooter);
-  game.flying = createFlyingBubble(
-    game.shooter.x,
-    game.shooter.y,
-    game.shooter.angleDeg,
-    bubble,
-  );
-  sfx.shoot();
-  return true;
-}
-
-function attachBubble(row, col, bubble) {
-  while (game.board.length <= row) {
-    const empty = [];
-    for (let c = 0; c < rowLength(game.board.length); c++) empty.push(null);
-    game.board.push(empty);
+  shoot() {
+    if (this.screen !== 'playing' || this.projectile) return;
+    this.projectile = this.shooter.fire();
+    this.stats.shots++;
+    this.sound.shootSound();
   }
-  game.board[row][col] = { color: bubble.color, kind: bubble.kind };
-}
 
-function resolvePlacement(row, col, placed) {
-  const center = cellCenter(row, col);
-  sfx.stick();
+  // ---------------------------------------------------------- the shot cycle
 
-  if (placed.kind === 'bomb') {
-    const blast = cellsInRadius(game.board, row, col, 2);
-    removeCells(game.board, blast);
-    for (const c of blast) {
-      const p = cellCenter(c.row, c.col);
-      burst(p.x, p.y, '#ffb13c', 8);
+  _resolveStick(row, col) {
+    const cell = this.projectile.bubble;
+    if (row >= this.board.length) this.board.push(new Array(GAME.cols).fill(null));
+    this.board[row][col] = { ...cell };
+    this.projectile = null;
+    this.sound.stickSound();
+
+    const power = resolvePowerup(this.board, row, col, this.dropPx);
+    if (power.kind === 'bomb') {
+      this._clearCells(power.cells, 'bomb');
+      this.sound.bombSound();
+      this._afterShot();
+      return;
     }
-    addScore(bombScore(blast.length), center.x, center.y - 30);
-    floatText(center.x, center.y - 56, '炸弹！不计连击', '#ffb13c', 15);
-    sfx.bomb();
-    game.combo = 0;
-  } else if (placed.kind === 'freeze') {
-    game.freezeTurns = 2;
-    addScore(FREEZE_SCORE, center.x, center.y - 30);
-    floatText(center.x, center.y - 56, '❄ 天花板冻结 2 发', '#7fe7ff', 15);
-    sfx.freeze();
-  } else {
-    // Normal or rainbow: find the matching cluster (3+ pops).
-    const cluster = clusterAt(game.board, row, col);
-    if (cluster.length >= 3) {
-      game.combo += 1;
-      const points = popScore(cluster.length, game.combo);
-      const burstColors = cluster.map((c) => {
-        const cell = game.board[c.row][c.col];
-        return cell ? CONFIG.colors[cell.color] : '#ffffff';
-      });
-      removeCells(game.board, cluster);
-      cluster.forEach((c, i) => {
-        const p = cellCenter(c.row, c.col);
-        burst(p.x, p.y, burstColors[i], 9);
-      });
-      addScore(points, center.x, center.y - 30);
-      if (game.combo >= 2) {
-        floatText(center.x, center.y - 56, `连击 x${game.combo}!`, '#ffd23c', 22);
+    if (power.kind === 'freeze') {
+      this.freezeTurns = power.freezeTurns;
+      this.sound.freezeSound();
+      const { x, y } = cellCenter(row, col, this.dropPx);
+      this.renderer.addFloater(x, y - 24, 'FROZEN!', '#7dd3fc');
+      // The landing shot itself must not consume a frozen turn.
+      this._afterShot(true);
+      return;
+    }
+
+    const group = floodGroup(this.board, row, col);
+    if (group.length >= 3) {
+      this.combo += 1;
+      this.stats.maxCombo = Math.max(this.stats.maxCombo, this.combo);
+      const points = popPoints(group.length, this.combo);
+      this.score += points;
+      this.stats.popped += group.length;
+      for (const [r, c] of group) {
+        const { x, y } = cellCenter(r, c, this.dropPx);
+        this.renderer.spawnPop(x, y, COLORS[this.board[r][c].color]);
       }
-      sfx.pop(game.combo);
+      const { x, y } = cellCenter(row, col, this.dropPx);
+      this.renderer.addFloater(x, y - 24, `+${points}`, '#ffd93d');
+      removeCells(this.board, group);
+      this.sound.popSound(group.length);
+      this._dropFloating();
     } else {
-      game.combo = 0;
+      this.combo = 0;
+    }
+    this._afterShot();
+  }
+
+  _clearCells(cells, cause) {
+    let points = 0;
+    for (const [r, c] of cells) {
+      const cell = this.board[r] && this.board[r][c];
+      if (!cell) continue;
+      const { x, y } = cellCenter(r, c, this.dropPx);
+      if (cell.kind === 'normal') this.renderer.spawnPop(x, y, COLORS[cell.color]);
+      else this.renderer.spawnPop(x, y, { base: '#ffd93d', light: '#fff3a6' });
+      points += GAME.popScore;
+    }
+    if (cells.length > 0) {
+      this.score += points;
+      this.stats.popped += cells.length;
+      const { x, y } = cellCenter(cells[0][0], cells[0][1], this.dropPx);
+      this.renderer.addFloater(x, y - 24, `+${points}`, '#ffd93d');
+    }
+    removeCells(this.board, cells);
+    this._dropFloating();
+  }
+
+  _dropFloating() {
+    const floating = floatingCells(this.board);
+    if (floating.length === 0) return;
+    const points = floating.length * GAME.fallScore;
+    this.score += points;
+    this.stats.popped += floating.length;
+    for (const [r, c] of floating) {
+      const { x, y } = cellCenter(r, c, this.dropPx);
+      const cell = this.board[r][c];
+      if (cell && cell.kind === 'normal') this.renderer.spawnFall(x, y, COLORS[cell.color]);
+    }
+    const [r0, c0] = floating[0];
+    const { x, y } = cellCenter(r0, c0, this.dropPx);
+    this.renderer.addFloater(x, y - 24, `+${points}`, '#80ed99');
+    removeCells(this.board, floating);
+    this.sound.fallSound(floating.length);
+  }
+
+  _afterShot(skipFreezeTick = false) {
+    // Load the next bubble before the ceiling moves, so colours stay honest.
+    this.shooter.load(colorsPresent(this.board));
+    if (this.freezeTurns > 0 && !skipFreezeTick) {
+      this.freezeTurns -= 1;
+    } else if (!skipFreezeTick) {
+      this.shotsSinceDrop += 1;
+      if (this.shotsSinceDrop >= GAME.shotsPerDropRow) {
+        this.shotsSinceDrop = 0;
+        this._dropCeiling();
+      }
+    }
+    if (this.screen !== 'playing') return;
+    if (boardIsEmpty(this.board)) {
+      this.levelBonus = 200 + 50 * this.level;
+      this.score += this.levelBonus;
+      this.screen = 'levelclear';
+      this.levelClearAt = performance.now();
+      this.sound.levelClearSound();
+      return;
+    }
+    if (lowestBubbleBottom(this.board, this.dropPx) >= GAME.dangerY) this.endGame();
+  }
+
+  _dropCeiling() {
+    this.dropPx += GAME.rowHeight;
+    if (this.dropPx >= GAME.rowHeight) {
+      this.dropPx -= GAME.rowHeight;
+      this.board.unshift(randomTopRow());
     }
   }
 
-  // Bubbles that lost their ceiling connection fall and score.
-  const floating = floatingCells(game.board);
-  if (floating.length > 0) {
-    for (const c of floating) {
-      const p = cellCenter(c.row, c.col);
-      const cell = game.board[c.row][c.col];
-      fallingBubble(p.x, p.y, cell ? cell.color : 'blue');
+  get shotsToDrop() {
+    return GAME.shotsPerDropRow - this.shotsSinceDrop;
+  }
+
+  // ---------------------------------------------------------- loop
+
+  _loop(t) {
+    const dt = Math.min(0.05, (t - this._last) / 1000 || 0.016);
+    this._last = t;
+    this.renderer.update(dt);
+
+    if (this.screen === 'levelclear' && t - this.levelClearAt > 1600) {
+      this.level += 1;
+      this.startLevel(this.level);
     }
-    removeCells(game.board, floating);
-    addScore(floating.length * DROP_SCORE, center.x, center.y - 80);
-    floatText(center.x, center.y - 104, `掉落 ${floating.length} 颗!`, '#3ddc84', 18);
-    sfx.drop();
-  }
 
-  // The freeze shot itself does not consume a frozen turn: the 2 frozen
-  // turns are the next two shots.
-  endTurn(placed.kind === 'freeze');
-}
-
-function endTurn(justFroze = false) {
-  // Win: the board is empty.
-  if (countBubbles(game.board) === 0) {
-    levelClear();
-    return;
-  }
-  // Ceiling pressure: one new row every N shots, unless frozen.
-  if (justFroze) {
-    // This shot placed the freeze; the freeze counter starts now.
-  } else if (game.freezeTurns > 0) {
-    game.freezeTurns -= 1;
-  } else {
-    game.shotsSinceDrop += 1;
-    if (game.shotsSinceDrop >= game.shotsPerDrop) {
-      game.shotsSinceDrop = 0;
-      pushCeilingRow(game.board);
-      floatText(CONFIG.canvasWidth / 2, 150, '天花板下压！', '#ff8a8a', 22);
+    if (this.screen === 'playing' && this.projectile) {
+      const event = stepProjectile(this.projectile, this.board, this.dropPx, dt);
+      if (event.type === 'bounce') this.sound.bounceSound();
+      else if (event.type === 'stick') this._resolveStick(event.row, event.col);
     }
-  }
-  // Lose: a bubble crossed the danger line.
-  if (lowestBubbleBottom(game.board) >= CONFIG.dangerY) {
-    gameOver('泡泡压过了危险线');
-  }
-}
 
-// ---------- input ----------
-
-function canvasPos(event) {
-  const rect = canvas.getBoundingClientRect();
-  return {
-    x: ((event.clientX - rect.left) / rect.width) * CONFIG.canvasWidth,
-    y: ((event.clientY - rect.top) / rect.height) * CONFIG.canvasHeight,
-  };
-}
-
-canvas.addEventListener('pointermove', (event) => {
-  const p = canvasPos(event);
-  game.pointer = p;
-  if (game.phase === 'playing' && !game.flying) {
-    aimAt(game.shooter, p.x, p.y);
-  }
-});
-
-canvas.addEventListener('pointerdown', (event) => {
-  sfx.ensure();
-  const p = canvasPos(event);
-  if (game.phase !== 'playing') {
-    const hit = game.overlayButtons.find(
-      (b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h,
-    );
-    if (hit) hit.onClick();
-    return;
-  }
-  aimAt(game.shooter, p.x, p.y);
-  shoot();
-});
-
-window.addEventListener('keydown', (event) => {
-  if (event.key === 'ArrowLeft') {
-    setAim(game.shooter, game.shooter.angleDeg - 3);
-    event.preventDefault();
-  } else if (event.key === 'ArrowRight') {
-    setAim(game.shooter, game.shooter.angleDeg + 3);
-    event.preventDefault();
-  } else if (event.key === ' ' || event.key === 'ArrowUp') {
-    sfx.ensure();
-    if (game.phase === 'playing') shoot();
-    else if (game.phase === 'title') startGame();
-    else if (game.phase === 'levelclear') startLevel(game.level + 1);
-    else if (game.phase === 'gameover') startGame();
-    event.preventDefault();
-  } else if (event.key === 'r' || event.key === 'R') {
-    startGame();
-  } else if (event.key === 'm' || event.key === 'M') {
-    game.muted = sfx.toggleMute();
-  }
-});
-
-// ---------- main loop ----------
-
-let lastT = performance.now();
-
-function frame(now) {
-  const dt = Math.min(0.05, (now - lastT) / 1000);
-  lastT = now;
-  const t = now;
-
-  // Flying bubble.
-  if (game.flying && game.phase === 'playing') {
-    const result = stepFlying(game.board, game.flying, dt);
-    if (result.status === 'attached') {
-      const bubble = {
-        color: game.flying.color,
-        kind: game.flying.kind,
-      };
-      attachBubble(result.row, result.col, bubble);
-      game.flying = null;
-      resolvePlacement(result.row, result.col, bubble);
+    if (this.screen === 'playing' && !this.projectile) {
+      this.aimRay = aimRay(this.board, { x: this.shooter.x, y: this.shooter.y }, this.shooter.angle, this.dropPx);
+    } else {
+      this.aimRay = null;
     }
+
+    this.renderer.draw({
+      screen: this.screen,
+      board: this.board,
+      titleBoard: this.titleBoard,
+      dropPx: this.dropPx,
+      shooter: this.shooter,
+      projectile: this.projectile,
+      aimActive: this.aimActive,
+      aimRay: this.aimRay,
+      score: this.score,
+      level: this.level,
+      levelBonus: this.levelBonus,
+      combo: this.combo,
+      freezeTurns: this.freezeTurns,
+      shotsToDrop: this.shotsToDrop,
+      stats: this.stats,
+      best: this.best,
+    });
+    requestAnimationFrame((t2) => this._loop(t2));
   }
 
-  // Particles.
-  for (const p of game.particles) {
-    p.life -= dt;
-    p.vy += (p.gravity || 0) * dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-  }
-  game.particles = game.particles.filter((p) => p.life > 0);
-  for (const t of game.texts) {
-    t.life -= dt;
-    t.y -= 34 * dt;
-  }
-  game.texts = game.texts.filter((t) => t.life > 0);
+  // ---------------------------------------------------------- test hooks
 
-  draw(t);
-  requestAnimationFrame(frame);
-}
-
-function draw(t) {
-  render.drawBackground(ctx, t, CONFIG.canvasWidth, CONFIG.canvasHeight);
-  render.drawBoard(ctx, game.board, t);
-
-  // Aim guide (only while a shot is ready).
-  if (game.phase === 'playing' && !game.flying) {
-    game.aim = simulateAim(
-      game.board,
-      game.shooter.x,
-      game.shooter.y,
-      game.shooter.angleDeg,
-      currentBubble(game.shooter).kind,
-    );
-    render.drawAimGuide(ctx, game.aim, game.shooter, game.board);
-  }
-
-  if (game.flying) {
-    render.drawBubble(ctx, game.flying.x, game.flying.y, game.flying);
-  }
-  // Falling bubbles are drawn as large particles.
-  for (const p of game.particles) {
-    if (p.bubble) {
-      render.drawBubble(ctx, p.x, p.y, { color: p.color, kind: 'normal' }, 0.9);
-    }
-  }
-  render.drawShooter(ctx, game.shooter);
-  render.drawEffects(
-    ctx,
-    game.particles.filter((p) => !p.bubble),
-    game.texts,
-  );
-  render.drawHud(ctx, {
-    score: game.score,
-    level: game.level,
-    combo: game.combo,
-    remaining: countBubbles(game.board),
-    freezeTurns: game.freezeTurns,
-    shotsUntilDrop: Math.max(
-      0,
-      game.shotsPerDrop - game.shotsSinceDrop,
-    ),
-    best,
-    muted: game.muted,
-  });
-  if (game.phase === 'playing') render.drawLegend(ctx);
-
-  game.overlayButtons = [];
-  if (game.phase === 'title') {
-    const w = CONFIG.canvasWidth;
-    const buttons = [
-      {
-        x: w / 2 - 110,
-        y: 640,
-        w: 220,
-        h: 56,
-        label: '▶ 开始游戏',
-        primary: true,
-        onClick: startGame,
+  // The browser checks drive the real game through these; they never bypass
+  // the flight, stick, match or ceiling rules.
+  _debug() {
+    const game = this;
+    return {
+      state() {
+        let count = 0;
+        for (const row of game.board) for (const cell of row) if (cell) count++;
+        return {
+          screen: game.screen,
+          score: game.score,
+          level: game.level,
+          combo: game.combo,
+          maxCombo: game.stats.maxCombo,
+          popped: game.stats.popped,
+          shots: game.stats.shots,
+          freezeTurns: game.freezeTurns,
+          shotsToDrop: game.shotsToDrop,
+          boardRows: game.board.length,
+          bubbleCount: count,
+          flying: !!game.projectile,
+          aimAngle: game.shooter.angle,
+          current: game.shooter.current,
+          next: game.shooter.next,
+        };
       },
-    ];
-    game.overlayButtons = buttons;
-    render.drawOverlay(
-      ctx,
-      '泡泡泻湖',
-      [
-        '鼠标瞄准，点击发射。左右墙壁可以反弹。',
-        '3 颗以上同色相连消除，悬空的泡泡会掉落加分。',
-        '天花板每几发就下压一排，泡泡过线就输。',
-        ...render.powerupLegendLines(),
-        '空格发射，← → 微调，R 重开，M 静音。',
-      ],
-      buttons,
-    );
-  } else if (game.phase === 'levelclear') {
-    const w = CONFIG.canvasWidth;
-    const buttons = [
-      {
-        x: w / 2 - 110,
-        y: 640,
-        w: 220,
-        h: 56,
-        label: `下一关 ▶`,
-        primary: true,
-        onClick: () => startLevel(game.level + 1),
+      start() {
+        game.startGame();
       },
-    ];
-    game.overlayButtons = buttons;
-    render.drawOverlay(
-      ctx,
-      `第 ${game.level} 关通过！`,
-      [`得分 ${game.score}，奖励已计入。`, '下一关泡泡更多，下压更快。'],
-      buttons,
-      '#3ddc84',
-    );
-  } else if (game.phase === 'gameover') {
-    const w = CONFIG.canvasWidth;
-    const buttons = [
-      {
-        x: w / 2 - 110,
-        y: 640,
-        w: 220,
-        h: 56,
-        label: '↻ 再来一局',
-        primary: true,
-        onClick: startGame,
+      setNext(bubble) {
+        game.shooter.next = bubble;
+        game.shooter.current = bubble;
       },
-    ];
-    game.overlayButtons = buttons;
-    render.drawOverlay(
-      ctx,
-      '游戏结束',
-      [`得分 ${game.score}`, `最高分 ${best}`, '按 R 或点按钮重开。'],
-      buttons,
-      '#ff5a5f',
-    );
+      aimAtCell(row, col) {
+        const { x, y } = cellCenter(row, col, game.dropPx);
+        game.shooter.aimAt(x, y);
+        game.aimActive = true;
+      },
+      shoot() {
+        game.shoot();
+      },
+      // Two red bubbles waiting low on the board; shoot a red at them to pop.
+      rigPop() {
+        game.board = createBoard(6).map((row) => row.map(() => null));
+        game.board[4][5] = { kind: 'normal', color: 0 };
+        game.board[4][6] = { kind: 'normal', color: 0 };
+        // Filler bubbles far from the shot lane: the pop must not clear
+        // the whole board (that would trigger the level-clear banner
+        // instead of showing the pop itself).
+        game.board[0][0] = { kind: 'normal', color: 1 };
+        game.board[0][1] = { kind: 'normal', color: 2 };
+        game.board[0][2] = { kind: 'normal', color: 3 };
+        game.board[1][0] = { kind: 'normal', color: 4 };
+        game.board[1][1] = { kind: 'normal', color: 5 };
+        game.shooter.current = { kind: 'normal', color: 0 };
+        game.shooter.next = { kind: 'normal', color: 0 };
+        game.dropPx = 0;
+      },
+      // A packed cluster; a bomb shot into it clears a whole ring.
+      rigBomb() {
+        game.board = createBoard(6).map((row) => row.map(() => null));
+        const palette = [1, 2, 3, 4, 5, 0, 1];
+        for (let r = 3; r <= 5; r++) {
+          for (let c = 4; c <= 7; c++) {
+            game.board[r][c] = { kind: 'normal', color: palette[(r + c) % palette.length] };
+          }
+        }
+        game.shooter.current = { kind: 'bomb' };
+        game.shooter.next = { kind: 'bomb' };
+        game.dropPx = 0;
+      },
+      // Fill the board down to the danger line, then run the real check.
+      rigGameOver() {
+        game.board = createBoard(16);
+        game.dropPx = 0;
+        if (lowestBubbleBottom(game.board, game.dropPx) >= GAME.dangerY) game.endGame();
+      },
+    };
   }
 }
 
-// ---------- fit the canvas to the window ----------
-
-function fitCanvas() {
-  const scale = Math.min(
-    window.innerWidth / CONFIG.canvasWidth,
-    window.innerHeight / CONFIG.canvasHeight,
-  );
-  canvas.style.width = `${Math.floor(CONFIG.canvasWidth * scale)}px`;
-  canvas.style.height = `${Math.floor(CONFIG.canvasHeight * scale)}px`;
-}
-window.addEventListener('resize', fitCanvas);
-fitCanvas();
-
-// ---------- test hooks (used by the local headless self-test only) ----------
-
-window.__bubbleGame = {
-  version: 'bubble-lagoon-1.0',
-  get phase() {
-    return game.phase;
-  },
-  get score() {
-    return game.score;
-  },
-  get level() {
-    return game.level;
-  },
-  get combo() {
-    return game.combo;
-  },
-  get remaining() {
-    return countBubbles(game.board);
-  },
-  get freezeTurns() {
-    return game.freezeTurns;
-  },
-  get shotsSinceDrop() {
-    return game.shotsSinceDrop;
-  },
-  get boardRows() {
-    return game.board.length;
-  },
-  /** Colours of the top row (a ceiling push changes this) — test setup only. */
-  get topRow() {
-    return game.board[0].map((c) => (c ? c.color : null)).join(',');
-  },
-  start: startGame,
-  startLevel,
-  /** Aim at angleDeg (from vertical) and fire. Returns false if busy. */
-  shoot(angleDeg) {
-    setAim(game.shooter, angleDeg);
-    return shoot();
-  },
-  /** Replace the board (rows of {color, kind} | null) — test setup only. */
-  setBoard(rows) {
-    game.board = rows;
-  },
-  /** Force the loaded bubble (test setup only). */
-  setLoaded(bubble) {
-    game.shooter.queue[0] = bubble;
-  },
-  gameOver,
-};
-
-requestAnimationFrame(frame);
+const canvas = document.getElementById('game');
+const game = new Game(canvas);
+window.__lagoon = game._debug();

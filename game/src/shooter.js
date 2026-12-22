@@ -1,70 +1,68 @@
-// Bubble Lagoon — the shooter: aim angle, the bubble queue, power-up odds.
-// The queue shows the loaded bubble plus the next two, so every shot is a
-// small decision: shoot now, or waste a shot to cycle to something better.
-import { CONFIG } from './config.js';
-import { POWERUP_CHANCES } from './powerups.js';
+// Bubble Lagoon — the shooter: aim angle, the loaded bubble and the next one.
+// The loaded bubble is usually a colour still on the board; sometimes it is a
+// bomb or a freeze bubble, so the player weighs when to spend it.
+import { GAME, COLORS, POWERUP } from './config.js';
 
-export function createShooter(random = Math.random) {
-  const shooter = {
-    x: CONFIG.canvasWidth / 2,
-    y: CONFIG.shooterY,
-    angleDeg: 0, // 0 = straight up; positive = to the right
-    queue: [],
-    shotsFired: 0,
-    random,
-  };
-  for (let i = 0; i < 3; i++) shooter.queue.push(drawBubble(shooter));
-  return shooter;
+function randomColour(present, rng) {
+  const pool = present.length > 0 ? present : COLORS.map((_, i) => i);
+  return pool[Math.floor(rng() * pool.length)];
 }
 
-/** Roll one bubble for the queue: mostly a colour, sometimes a power-up. */
-export function drawBubble(shooter) {
-  const roll = shooter.random();
-  let acc = 0;
-  for (const [kind, chance] of Object.entries(POWERUP_CHANCES)) {
-    acc += chance;
-    if (roll < acc) {
-      return {
-        color: randomColor(shooter.random),
-        kind,
-      };
-    }
+function rollBubble(present, rng) {
+  const roll = rng();
+  if (roll < GAME.bombChance) return { kind: POWERUP.bomb };
+  if (roll < GAME.bombChance + GAME.freezeChance) return { kind: POWERUP.freeze };
+  return { kind: 'normal', color: randomColour(present, rng) };
+}
+
+export class Shooter {
+  constructor() {
+    this.x = GAME.shooterX;
+    this.y = GAME.shooterY;
+    this.angle = 0; // radians from straight up; negative aims left
+    this.current = { kind: 'normal', color: 0 };
+    this.next = { kind: 'normal', color: 1 };
+    this.hasShot = false;
   }
-  return { color: randomColor(shooter.random), kind: 'normal' };
-}
 
-function randomColor(random) {
-  const palette = CONFIG.baseColors;
-  return palette[Math.floor(random() * palette.length)];
-}
+  load(present, rng = Math.random) {
+    this.current = this.next;
+    this.next = rollBubble(present, rng);
+  }
 
-/** The bubble loaded in the barrel right now. */
-export function currentBubble(shooter) {
-  return shooter.queue[0];
-}
+  reset(present, rng = Math.random) {
+    this.current = rollBubble(present, rng);
+    this.next = rollBubble(present, rng);
+    this.angle = 0;
+    this.hasShot = false;
+  }
 
-/** Fire: take the loaded bubble, refill the queue, count the shot. */
-export function takeBubble(shooter) {
-  const bubble = shooter.queue.shift();
-  shooter.queue.push(drawBubble(shooter));
-  shooter.shotsFired++;
-  return bubble;
-}
+  // Point the barrel at a canvas position (clamped to the allowed cone).
+  aimAt(px, py) {
+    const dx = px - this.x;
+    const dy = py - this.y;
+    if (dy >= -8) return; // never aim down or flat
+    let angle = Math.atan2(dx, -dy);
+    const max = (GAME.maxAimDegrees * Math.PI) / 180;
+    this.angle = Math.max(-max, Math.min(max, angle));
+  }
 
-/** Clamp the aim angle to the legal cone and store it. */
-export function setAim(shooter, angleDeg) {
-  shooter.angleDeg = Math.max(
-    -CONFIG.maxAimDeg,
-    Math.min(CONFIG.maxAimDeg, angleDeg),
-  );
-  return shooter.angleDeg;
-}
+  aimBy(deltaRad) {
+    const max = (GAME.maxAimDegrees * Math.PI) / 180;
+    this.angle = Math.max(-max, Math.min(max, this.angle + deltaRad));
+  }
 
-/** Aim from a pointer position: angle from the shooter to the pointer. */
-export function aimAt(shooter, pointerX, pointerY) {
-  const dx = pointerX - shooter.x;
-  const dy = shooter.y - pointerY; // up is positive here
-  if (dy <= 4) return shooter.angleDeg; // never aim down or flat
-  const angleDeg = (Math.atan2(dx, dy) * 180) / Math.PI;
-  return setAim(shooter, angleDeg);
+  // The flying bubble this shot becomes.
+  fire() {
+    const speed = GAME.projectileSpeed;
+    const bubble = this.current;
+    this.hasShot = true;
+    return {
+      x: this.x,
+      y: this.y - GAME.bubbleRadius - 6,
+      vx: Math.sin(this.angle) * speed,
+      vy: -Math.cos(this.angle) * speed,
+      bubble,
+    };
+  }
 }
